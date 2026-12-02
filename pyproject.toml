@@ -46,6 +46,10 @@ dev = [
     "twine",
     "pytest>=7",
     "pytest-cov",
+    # Used by the test suite as the reference implementation for the ASE
+    # .traj and VASP formats, and to generate .traj fixtures.  Tests that
+    # need it are skipped when it is absent.
+    "ase>=3.22.1",
 ]
 
 [project.urls]
@@ -60,3 +64,8 @@ fishmol = "fishmol.__main__:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["fishmol*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# tests/ imports conftest helpers (and test_cp2k fixtures) by module name.
+pythonpath = ["tests"]

@@ -62,12 +62,76 @@ def make_comb(a: Union[int, List[Any]], b: Union[int, List[Any]]) -> List[Any]:
         raise ValueError("Valid input of a and b: int, list, list of lists of int.")
     return comb
 
+#: The one canonical unit-cell container used across fishmol.  ``lattice`` holds
+#: the lattice vectors as **rows**, in angstrom, or ``None`` when unknown.
+#: Re-exported as :data:`fishmol.atoms.Cell`.
+Cell = make_dataclass("Cell", 'lattice')
+
+
+def as_cell(cell: Any) -> 'Cell':
+    """Coerce *cell* into the canonical :class:`Cell` dataobject.
+
+    Accepts ``None`` (giving ``Cell(lattice=None)`` rather than a 0-d object
+    array), an existing cell-like object exposing ``.lattice``, or anything
+    array-like of shape ``(3, 3)``.
+
+    Parameters
+    ----------
+    cell : None or Cell or array-like
+        Lattice vectors as rows, in angstrom.
+
+    Returns
+    -------
+    Cell
+        Dataobject whose ``lattice`` is either ``None`` or a ``(3, 3)``
+        float64 array.
+    """
+    if cell is None:
+        return Cell(None)
+    lattice = getattr(cell, 'lattice', None)
+    if lattice is None:
+        if isinstance(cell, dataobject):
+            return Cell(None)
+        lattice = cell
+    lattice = np.asarray(lattice)
+    if lattice.dtype == object or lattice.shape == ():
+        # e.g. the legacy ``Cell(np.asarray(None))`` 0-d object array.
+        return Cell(None)
+    return Cell(np.asarray(lattice, dtype=float))
+
+
+def _lattice_of(cell: Any, caller: str) -> np.ndarray:
+    """Return the ``(3, 3)`` lattice of *cell*, or raise a helpful error.
+
+    ``cart2xys``/``xys2cart`` used to fail with a bare
+    ``AttributeError: 'numpy.ndarray' object has no attribute 'lattice'``
+    (raw array passed) or with a cryptic dtype error (no cell at all).  This
+    turns both into an actionable message.
+    """
+    lattice = getattr(cell, 'lattice', None)
+    if lattice is None:
+        if cell is None or isinstance(cell, dataobject):
+            raise ValueError(
+                f"{caller}() needs a unit cell, but none is attached to this "
+                "frame. Pass cell= when creating the Trajectory, or read a "
+                "file that carries per-frame lattice information."
+            )
+        lattice = cell
+    lattice = np.asarray(lattice, dtype=float)
+    if lattice.shape != (3, 3):
+        raise ValueError(
+            f"{caller}() expected a (3, 3) lattice (vectors as rows), got "
+            f"shape {lattice.shape}."
+        )
+    return lattice
+
+
 def cart2xys(pos: Union[np.ndarray, List[float]], cell: Any) -> np.ndarray:
     """
     Cartesian (absolute) position in angstrom to fractional position (scaled position in lattice).
     """
     pos = np.asarray(pos)
-    bg = np.linalg.inv(cell.lattice)
+    bg = np.linalg.inv(_lattice_of(cell, 'cart2xys'))
     return np.dot(pos, bg)
 
 def xys2cart(pos: Union[np.ndarray, List[float]], cell: Any) -> np.ndarray:
@@ -75,7 +139,7 @@ def xys2cart(pos: Union[np.ndarray, List[float]], cell: Any) -> np.ndarray:
     Fractional position (scaled position in lattice) to cartesian (absolute) position in angstrom.
     """
     pos = np.asarray(pos)
-    return np.dot(pos, cell.lattice)
+    return np.dot(pos, _lattice_of(cell, 'xys2cart'))
 
 def translate_pretty(fractional: np.ndarray, pbc: Union[Sequence[bool], np.ndarray]) -> np.ndarray:
     """Translates atoms such that fractional positions are minimized."""
@@ -100,11 +164,7 @@ def retrieve_symbol(string: str) -> str:
     return ''.join([i for i in string if not i.isdigit()])
 
 def mic_dist(pos1: np.ndarray, pos2: np.ndarray, cell: Any = None) -> Union[float, np.ndarray]:
-    dc_cell = make_dataclass("Cell", 'lattice')
-    if isinstance(cell, dataobject):
-        pass
-    else:
-        cell = dc_cell(np.asarray(cell))
+    cell = as_cell(cell)
     a2b = pos2 - pos1
     a2b = cart2xys(a2b, cell)
     a2b -= np.round(a2b)

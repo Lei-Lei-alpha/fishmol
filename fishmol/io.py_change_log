@@ -9,3 +9,149 @@
 - Improved `_parse_lammps_data` for more robust comment handling in the Masses section.
 - Updated `_guess_symbol_from_mass` to also recognize atomic numbers (integers in Z range).
 - Preserved all existing documentation and comments.
+
+## 2026-09-30 - Remove LAMMPS trajectory support
+
+- Removed `read_lammps`, `_parse_lammps_log`, `_parse_lammps_data`, `_parse_lammps_masses`, `_parse_lammps_symbols` and `_guess_symbol_from_mass`; the `.lammpstrj` parser was not reliable.
+- `read_trajectory_files` no longer discovers LAMMPS output and no longer takes `log_path`; extended XYZ (or a CP2K folder) is the supported MD trajectory input.
+- Passing a `.lammpstrj` file now raises a `ValueError` asking for conversion to extended XYZ (e.g. with ASE or OVITO).
+- Folder discovery now also picks up `*.extxyz` files, preferring them over `*.xyz`.
+
+## 2026-12-02 - Rewrite as an extensible multi-format io package
+
+`fishmol/io.py` is replaced by the `fishmol/io/` package. Trajectory formats
+are now plugins in a registry, so adding one is additive: write a module with
+an `iread_<name>` generator and register a `FormatSpec`.
+
+### New structure
+
+- `fishmol/io/formats.py` - `FormatSpec` registry, `register()`, `filetype()`
+  name/content detection, `string2index`/`index2range` frame selection, and
+  `FrameChunk`/`FrameIterator` for lazy per-frame reading. Third-party formats
+  can also register themselves through the `fishmol.ioformats` entry-point
+  group.
+- `fishmol/io/units.py` - the canonical fishmol unit system (A, fs, eV, eV/A,
+  A/fs) plus CP2K atomic-unit and LAMMPS unit-style conversion tables. The
+  constants are the CODATA 2014 values and match `ase.units` exactly.
+- `fishmol/io/extxyz.py`, `cp2k.py`, `lammps.py`, `vasp.py`, `asetraj.py` -
+  one module per format family.
+- `fishmol/io/_build.py` - internal `make_atoms()`/`opener()` helpers.
+
+### New public API
+
+`read()`, `iread()` (streaming), `write()`, `filetype()`, `info()`,
+`sniff_run_folder()`, plus `register`/`registry`/`FormatSpec` as extension
+points.
+
+### Formats
+
+| format | read | write | files |
+| --- | --- | --- | --- |
+| `extxyz` | yes | yes | `*.xyz`, `*.extxyz` |
+| `cp2k` | yes | no | run folder, `*-pos-1.xyz` + `.cell`/`.frc`/`.vel` |
+| `lammps-dump` | yes | yes | `*.lammpstrj`, `dump.*` |
+| `lammps-data` | yes | yes | `*.data` |
+| `vasp-xdatcar` | yes | yes | `XDATCAR` |
+| `vasp-poscar` | yes | yes | `POSCAR`, `CONTCAR` |
+| `vasp-outcar` | yes | no | `OUTCAR` |
+| `vasp-xml` | yes | no | `vasprun.xml` |
+| `ase-traj` | yes | yes | `*.traj` |
+
+LAMMPS support is restored (it was removed on 2026-09-30 as unreliable). The
+new reader dispatches position columns from the `ITEM: ATOMS` header, so
+`xs/ys/zs`, `xu/yu/zu` and `xsu/ysu/zsu` are handled as well as `x/y/z` -
+reading scaled coordinates as angstrom was the main source of silently wrong
+trajectories. Velocities, forces and charges are read, atoms are sorted by
+`id`, `pbc` comes from the box flags, and both the tilted and the
+general-triclinic (`abc`) box forms are supported. Atom types resolve through
+an explicit priority chain (`symbol_of_type` > `specorder` > `.symbols` >
+`.masses` > `.data` Masses > `mass`/`element` columns > `log.lammps`) and an
+unresolved type now yields `X<type>` **with a warning** instead of a silent
+guess.
+
+ASE `.traj` is read and written by a bundled ULM parser, so there is no `ase`
+dependency. Round-trips in both directions were verified against ASE 3.30.
+
+### Behaviour changes
+
+- **Units are now converted by default.** CP2K energies (Hartree), forces
+  (Hartree/Bohr) and velocities (Bohr/a.u.) and LAMMPS values in non-`metal`
+  unit styles are converted into A/fs/eV/eV-A. The source system is recorded in
+  `Atoms.info['source_units']`; pass `units='raw'` to get the file's own
+  numbers back. Previously these were stored unconverted, so a single `Atoms`
+  object could mix unit systems.
+- **Readers return Cartesian coordinates by default**, including for the
+  formats that store fractional ones (`XDATCAR`, `vasprun.xml`, `Direct`
+  POSCARs, LAMMPS `xs/ys/zs` dumps). `calc_com`, the MSD and VRD paths and the
+  dimer centre-of-mass criteria all read `Atoms.pos` directly, so a fractional
+  frame would silently mix bases. Pass `basis='crystal'` to keep fractional
+  coordinates.
+- **`timestep` means the time between stored frames in every reader**, in fs,
+  matching what `Trajectory.timestep` has always been documented as. A LAMMPS
+  dump records an integration-step *counter* rather than a time, so it also
+  accepts `md_timestep=` (fs per integration step); with neither,
+  `Atoms.timestamp` is the raw counter.
+- **The LAMMPS writers emit the unit style they are told to**, so a
+  write-then-read round-trip is lossless. They also format values to a fixed
+  number of *significant digits* rather than decimal places.
+- Frames are read lazily, so `index` no longer costs a full-file parse.
+
+### Bug fixes
+
+- Extended XYZ files written by fishmol itself were unreadable: the old
+  `key=value`-only comment parser could not handle
+  `Properties = frame: 0, t: 0 fs, Cell: [[...]]`, so the cell, frame number
+  and time were all silently dropped (affects `docs/test/cage1-test.xyz` and
+  `cage1_test_wrapped.xyz`). All three comment dialects - ASE/OVITO `Lattice=`,
+  CP2K `i =`/`time =`/`E =`, and the legacy fishmol nested list - are now
+  parsed.
+- `Properties=` is re-read per frame instead of being taken from frame 0.
+- VASP `XDATCAR` frame headers are detected by `configuration=`, so
+  `Cartesian configuration=` works; ASE's reader truncates such a file to one
+  frame without error.
+- CP2K sidecar frames are matched by step counter rather than by position, so a
+  `.frc`/`.vel` file printed on a different `&EACH` stride no longer
+  misaligns.
+- `XDATCAR`/`POSCAR` species are expanded into an explicit per-atom symbol
+  list rather than a formula string, which could not express counts above 9.
+- A VASP-4 POSCAR comment line with a trailing or leading word (`Fe2O3 bulk`)
+  no longer discards the species it had already parsed from the formula.
+- An explicit `symbol_of_type=`/`specorder=` now outranks a dump's own
+  `element`/`mass` columns, as the documented priority order says; previously
+  the columns won and the caller's mapping was silently ignored.
+- A CP2K sidecar with no record for a given step leaves that frame's forces or
+  velocities unset and warns, instead of substituting a neighbouring step's
+  data - the exact misalignment the step-counter matching exists to prevent.
+- `X<type>` placeholders for unmapped LAMMPS atom types now produce an
+  actionable `KeyError` from mass-weighted maths (naming the types and how to
+  map them) rather than a bare `KeyError('X1')` from inside an analysis
+  routine.
+- The single-structure readers (`lammps-data`, `vasp-poscar`) honour `index`,
+  so an out-of-range index raises `IndexError` instead of quietly returning
+  the one frame.
+- The `electron` and `nano` LAMMPS pressure factors were inverted
+  (`1e9 * GPa` instead of `1e-9 * GPa`), off by 10^18.
+- The `nano` LAMMPS style's `energy` and `force` factors were 1.0, i.e. "assume
+  eV and eV/A", but the style uses attogram-nm-ns combinations
+  (energy = 1e-21 J, force = 1e-12 N), so forces from a `units nano` run were
+  off by ~1600x. Its pressure unit is attogram/(nm*ns^2) = 1e6 Pa, not Pa.
+
+### Supporting changes outside the package
+
+- `fishmol/data.py`: added `chemical_symbols`, `atomic_numbers`,
+  `atomic_masses`, `symbol_from_z()`, `symbol_from_mass()` and `masses_of()`,
+  all derived from the existing Z-ordered `elements` dict.
+- `fishmol/utils.py`: `Cell` and the new `as_cell()` now live here as the
+  single canonical definition (previously `make_dataclass("Cell", ...)` was
+  called in six places). `cart2xys`/`xys2cart` raise an explanatory error
+  instead of `AttributeError` when no cell is attached.
+- `fishmol/atoms.py`: added `Atoms.info` (per-frame metadata) and
+  `Atoms.has_cell`; `Atoms(cell=None)` now gives `Cell(lattice=None)` instead
+  of a 0-d object array; `energy`, `timestamp`, `pbc` and `info` survive
+  slicing; `calc_com()` reports unknown symbols through `data.masses_of()`.
+- `fishmol/dimer.py`: the `frame.cell is not None` guard, which was always
+  true, became `frame.has_cell`.
+- `fishmol/trj.py`: `Trajectory` gained `format=` and `**read_kwargs`, and
+  `write()` gained `format=` plus `**kwargs`. `read_extxyz`, `write_extxyz`
+  and `read_trajectory_files` are kept as backward-compatible shims, so every
+  existing call site and notebook keeps working unchanged.

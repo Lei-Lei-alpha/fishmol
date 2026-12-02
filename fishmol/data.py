@@ -55,3 +55,117 @@ vdW_R = {"H": 1.2, "He": 1.4, "Li": 1.82, "Be":  None, "B":  None, "C": 1.7, "N"
          "Bk":  None, "Cf":  None, "Es":  None, "Fm":  None, "Md":  None, "No":  None, "Lr":  None, "Rf":  None,
          "Db":  None, "Sg":  None, "Bh":  None, "Hs":  None, "Mt":  None, "Ds":  None, "Rg":  None, "Cn":  None,
          "Nh":  None, "Fl":  None, "Mc":  None, "Lv":  None, "Ts":  None, "Og":  None, }
+
+# ── Derived element lookups ───────────────────────────────────────────────────
+#
+# ``elements`` above is written in order of increasing atomic number, so the
+# symbol list and the symbol -> Z map can be derived from it rather than
+# duplicating a second table that could drift out of sync.
+
+#: Chemical symbols indexed by atomic number: ``chemical_symbols[26] == 'Fe'``.
+#: Index 0 is the dummy symbol ``'X'`` so that the list is Z-indexable.
+chemical_symbols = ['X'] + list(elements.keys())
+
+#: Atomic number for each chemical symbol: ``atomic_numbers['Fe'] == 26``.
+atomic_numbers = {symb: z for z, symb in enumerate(chemical_symbols) if z > 0}
+
+#: Standard atomic mass indexed by atomic number (``atomic_masses[26]``).
+#: Index 0 is 0.0 to keep the list Z-indexable.
+atomic_masses = [0.0] + list(elements.values())
+
+
+def symbol_from_z(z):
+    """Return the chemical symbol for atomic number *z*.
+
+    Parameters
+    ----------
+    z : int
+        Atomic number, 1-118.
+
+    Returns
+    -------
+    str
+        Chemical symbol, or ``'X'`` when *z* is out of range.
+    """
+    try:
+        z = int(z)
+    except (TypeError, ValueError):
+        return 'X'
+    if 1 <= z < len(chemical_symbols):
+        return chemical_symbols[z]
+    return 'X'
+
+
+def masses_of(symbols):
+    """Return the standard atomic mass of each symbol, as a list of floats.
+
+    Parameters
+    ----------
+    symbols : iterable of str
+        Chemical symbols.
+
+    Returns
+    -------
+    list of float
+        Masses in u, in the order given.
+
+    Raises
+    ------
+    KeyError
+        If a symbol is not a chemical element.  The message names the
+        offending labels and, for the ``X<type>`` placeholders that the LAMMPS
+        reader emits for unmapped atom types, explains how to fix the read ---
+        a bare ``KeyError('X1')`` from deep inside an analysis routine does
+        not.
+    """
+    missing = sorted({str(s) for s in symbols if str(s) not in elements})
+    if missing:
+        placeholders = [m for m in missing if m.startswith('X')]
+        hint = ''
+        if placeholders:
+            example = placeholders[0]
+            hint = (
+                " Labels like "
+                f"{', '.join(repr(p) for p in placeholders)} are placeholders "
+                "for atom types fishmol could not map to an element while "
+                "reading the trajectory. Re-read it with "
+                f"symbol_of_type={{{example[1:]}: 'Xx'}}, or specorder=[...], "
+                "or alongside a .symbols/.masses/.data sidecar."
+            )
+        raise KeyError(
+            "No atomic mass is known for "
+            f"{', '.join(repr(m) for m in missing)}.{hint}"
+        )
+    return [elements[str(s)] for s in symbols]
+
+
+def symbol_from_mass(mass, tol=0.5):
+    """Return the chemical symbol whose standard mass is closest to *mass*.
+
+    Used to map LAMMPS atom types to elements when only a ``Masses`` section
+    or a ``mass`` dump column is available.
+
+    Parameters
+    ----------
+    mass : float
+        Atomic mass in u (g/mol).
+    tol : float, optional
+        Maximum absolute deviation accepted, in u.  Default 0.5, which
+        separates every pair of neighbouring elements except the heaviest
+        synthetic ones.
+
+    Returns
+    -------
+    str
+        Chemical symbol, or ``'X'`` when nothing matches within *tol*.
+    """
+    try:
+        mass = float(mass)
+    except (TypeError, ValueError):
+        return 'X'
+    best, best_err = 'X', float('inf')
+    for symb, ref in elements.items():
+        err = abs(ref - mass)
+        if err < best_err:
+            best, best_err = symb, err
+    return best if best_err <= tol else 'X'

@@ -1,10 +1,15 @@
 """
 Trajectory object for MD post-processing.
 
-Reads extended XYZ files via :mod:`fishmol.io`, which parses per-frame
-``Lattice=`` fields automatically.  This makes both NVT (fixed cell) and
-NPT (variable cell) trajectories transparent to callers: each
-:class:`~fishmol.atoms.Atoms` frame carries its own ``.cell``.
+Trajectories are loaded through :mod:`fishmol.io`, whose format registry
+detects the input automatically, so :class:`Trajectory` reads extended XYZ,
+CP2K runs, LAMMPS dumps, VASP ``XDATCAR``/``OUTCAR``/``vasprun.xml`` and ASE
+``.traj`` files --- or a whole simulation directory --- through the same
+constructor.
+
+Every frame carries its own ``.cell``, so NVT (fixed cell) and NPT (variable
+cell) trajectories are equally transparent to callers, and every reader returns
+canonical fishmol units (angstrom, fs, eV, eV/A, A/fs).
 """
 
 import numpy as np
@@ -22,11 +27,17 @@ class Trajectory:
     Parameters
     ----------
     timestep : float
-        Nominal time step between consecutive stored frames in **fs**.
+        Nominal time step between consecutive stored frames in **fs**.  This
+        is the frame spacing, not the MD integration step; for a LAMMPS dump,
+        whose header records a step counter, pass ``md_timestep=`` if you want
+        timestamps derived from that counter instead.
     data : str, optional
-        Path to an extended XYZ trajectory file, a LAMMPS .lammpstrj file, 
-        or a directory containing a simulation (CP2K or LAMMPS).
-        When supplied the file or directory is read immediately; *natoms*, 
+        Path to a trajectory file or to a simulation run directory.  The
+        format is detected automatically --- extended XYZ (``.xyz``,
+        ``.extxyz``), CP2K output, LAMMPS dumps (``.lammpstrj``, ``dump.*``)
+        and data files, VASP ``XDATCAR``/``OUTCAR``/``vasprun.xml``/``POSCAR``,
+        and ASE ``.traj``.  See :func:`fishmol.io.info` for the full list.
+        When supplied the file or directory is read immediately; *natoms*,
         *nframes*, and *frames* are derived from it and must not be passed as well.
     natoms : int, optional
         Number of atoms per frame — required when *data* is not given.
@@ -35,8 +46,9 @@ class Trajectory:
     frames : list of :class:`~fishmol.atoms.Atoms`, optional
         Pre-built frame list — required when *data* is not given.
     index : str or int or slice, optional
-        Frame selection passed directly to :func:`~fishmol.io.read_extxyz`.
-        ``':'`` (default) reads every frame.
+        Frame selection passed directly to :func:`fishmol.io.read` ---
+        ``':'`` (default) reads every frame, ``-1`` only the last,
+        ``'::10'`` every tenth.
     cell : array-like of shape (3, 3) or None, optional
         Fallback cell (lattice vectors as rows, in Å) used when the
         trajectory file does not contain ``Lattice=`` fields — typical for
@@ -49,6 +61,16 @@ class Trajectory:
         Explicit path to a force file (e.g., frc-1.xyz).
     vel_path : str, optional
         Explicit path to a velocity file (e.g., vel-1.xyz).
+    format : str, optional
+        Force a specific reader instead of auto-detecting, e.g.
+        ``format='lammps-dump'`` for a dump file with an unusual name.
+    **read_kwargs
+        Extra options forwarded to the format reader, e.g.
+        ``units='real'``, ``md_timestep=0.5`` or ``symbol_of_type={1: 'Fe'}``
+        for LAMMPS, ``force_unit='eV/Angstrom'`` for a CP2K run that did not
+        use atomic units, or ``basis='crystal'`` to keep fractional
+        coordinates instead of the default Cartesian.  See the ``iread_*``
+        functions in :mod:`fishmol.io`.
 
     Attributes
     ----------
@@ -70,10 +92,20 @@ class Trajectory:
     >>> traj.frames[0].cell.lattice   # first-frame cell (3,3) array
     >>> traj.frames[-1].cell.lattice  # last-frame cell (different for NPT)
     
-    Folder — automatically discover CP2K or LAMMPS output:
-    
+    Folder — automatically discover a CP2K, LAMMPS or VASP run:
+
     >>> traj = Trajectory(data="test_data")  # CP2K folder
-    >>> traj = Trajectory(data="test_lammps") # LAMMPS folder
+
+    Other formats, all through the same constructor:
+
+    >>> traj = Trajectory(data="run.lammpstrj")          # LAMMPS dump
+    >>> traj = Trajectory(data="XDATCAR", timestep=1.0)  # VASP MD
+    >>> traj = Trajectory(data="md.traj")                # ASE trajectory
+
+    LAMMPS runs that did not use ``units metal`` need the style named, since
+    the dump file does not record it:
+
+    >>> traj = Trajectory(data="run.lammpstrj", units="real")
     """
 
     def __init__(
@@ -88,21 +120,28 @@ class Trajectory:
         cell_path: Optional[str] = None,
         frc_path: Optional[str] = None,
         vel_path: Optional[str] = None,
+        format: Optional[str] = None,
+        **read_kwargs: Any,
     ) -> None:
         self.timestep = timestep if timestep is not None else 5.0
         self.data = data
         self.index = index if index is not None else ':'
         self._cell_fallback = cell
+        self.format = format
+        self._read_kwargs = dict(read_kwargs)
 
         if self.data is not None:
-            # Use the flexible reader that handles files and directories
+            # fishmol.io detects the format and wires up any sidecar files.
             self.natoms, self.nframes, self.frames = _io.read_trajectory_files(
                 path=self.data,
                 index=self.index,
                 timestep=self.timestep,
+                cell=cell,
                 cell_path=cell_path,
                 frc_path=frc_path,
                 vel_path=vel_path,
+                format=format,
+                **read_kwargs,
             )
         else:
             self.natoms = natoms
@@ -185,31 +224,60 @@ class Trajectory:
             frames=frames,
             index=n,
             cell=self._cell_fallback,
+            format=self.format,
+            **self._read_kwargs,
         )
 
     # ── I/O ──────────────────────────────────────────────────────────────────
 
-    def write(self, filename: Optional[str] = None) -> None:
-        """Write the trajectory to an extended XYZ file.
+    def write(self, filename: Optional[str] = None,
+              format: Optional[str] = None, **kwargs: Any) -> None:
+        """Write the trajectory out again.
 
-        Each frame's cell is encoded as ``Lattice=`` in the comment line so
-        that NPT trajectories round-trip correctly through
-        :func:`~fishmol.io.read_extxyz`.
+        The output format follows *filename* unless *format* says otherwise,
+        so ``traj.write("out.xyz")`` writes extended XYZ (the default),
+        ``traj.write("out.traj")`` writes an ASE trajectory, and
+        ``traj.write("out.lammpstrj")`` writes a LAMMPS dump.
+
+        For extended XYZ each frame's cell is encoded as ``Lattice=`` in the
+        comment line, so NPT trajectories round-trip correctly through
+        :func:`fishmol.io.read`.
 
         Parameters
         ----------
         filename : str, optional
-            Output path.  Defaults to ``"trajectory.xyz"``.  If the file
-            already exists a numeric suffix is appended automatically.
+            Output path.  Defaults to ``"trajectory.xyz"``.  For extended XYZ
+            an existing file is never overwritten --- a numeric suffix is
+            appended instead and the chosen name is printed.
+        format : str, optional
+            Force an output format; see :func:`fishmol.io.info`.  Note that
+            ``vasp-outcar`` and ``vasp-xml`` are VASP *output* formats and
+            cannot be written.
+        **kwargs
+            Forwarded to the format writer, e.g. ``precision=10`` or
+            ``specorder=['Fe', 'H']``.
+
+        Examples
+        --------
+        >>> traj.write()                                  # trajectory.xyz
+        >>> traj.write("thinned.extxyz")
+        >>> traj.write("for_ase.traj")
+        >>> traj.write("POSCAR", format="vasp-poscar")
         """
         if filename is None:
             filename = "trajectory.xyz"
-        _io.write_extxyz(
-            frames=self.frames,
-            filename=filename,
-            natoms=self.natoms,
-            timestep=self.timestep,
-        )
+        if format is None and _io.filetype(filename, read=False) == 'extxyz':
+            # Preserve the historical never-overwrite behaviour for XYZ.
+            _io.write_extxyz(
+                frames=self.frames,
+                filename=filename,
+                natoms=self.natoms,
+                timestep=self.timestep,
+                **kwargs,
+            )
+            return
+        kwargs.setdefault('timestep', self.timestep)
+        _io.write(filename, self.frames, format=format, **kwargs)
 
     # ── trajectory operations ─────────────────────────────────────────────────
 

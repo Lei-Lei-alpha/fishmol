@@ -31,6 +31,32 @@ plt.rcParams.update({
 ramp_colors = ["#ffffff", "#9ecae1", "#2166ac", "#1a9850", "#ffff33", "#b2182b", "#67000d"]
 color_ramp = LinearSegmentedColormap.from_list( 'my_list', [ Color( c1 ).rgb for c1 in ramp_colors ] )
 
+def _hashable(x):
+    """Recursively convert an index or (nested) index list/array to a hashable tuple."""
+    if isinstance(x, (list, tuple, np.ndarray)):
+        return tuple(_hashable(v) for v in x)
+    return int(x)
+
+def _canon(pair):
+    """Order-independent key for a pair whose members are atom indices or atom-index groups."""
+    return tuple(sorted(_hashable(m) for m in pair))
+
+def _as_index(member):
+    """Convert a pair member (int, list or ndarray of ints) into an index accepted by Atoms.__getitem__."""
+    if isinstance(member, (list, tuple, np.ndarray)):
+        return [int(v) for v in member]
+    return int(member)
+
+def _pairs_array(pairs):
+    """Store pairs as an ndarray; groups of unequal size go into an (n, 2) object array."""
+    try:
+        return np.asarray(pairs)
+    except ValueError:
+        arr = np.empty((len(pairs), 2), dtype=object)
+        for i, (a, b) in enumerate(pairs):
+            arr[i, 0], arr[i, 1] = list(a), list(b)
+        return arr
+
 class dimers(object):
     """Frame-by-frame dimer pair detection from geometry criteria.
 
@@ -116,16 +142,17 @@ class dimers(object):
         """
         # Case 1: Centre of Mass dimers (molecule indices)
         if self.com:
-            raw_pairs = [list(x) for x in itertools.product(self.g1, self.g2) if x[0] != x[1]]
+            raw_pairs = [list(x) for x in itertools.product(self.g1, self.g2)
+                         if _hashable(x[0]) != _hashable(x[1])]
             # Remove symmetric duplicates: if (A,B) and (B,A) both exist, keep one.
             seen = set()
             unique_pairs = []
             for p in raw_pairs:
-                canon = tuple(sorted(p))
+                canon = _canon(p)
                 if canon not in seen:
                     unique_pairs.append(p)
                     seen.add(canon)
-            self.results.pairs = np.asarray(unique_pairs)
+            self.results.pairs = _pairs_array(unique_pairs)
             
         # Case 2: Simple atom-pair dimers (distance only)
         elif self.criteria.angle is None:
@@ -170,6 +197,9 @@ class dimers(object):
         
         # 1. Resolve distance criteria
         if isinstance(self.criteria.distance, str):
+            if self.com:
+                raise ValueError("Radius-based distance criteria (e.g. '1.05vdw_sum') are only valid when com=False. "
+                                 "Pass a float cutoff in Å for centre-of-mass dimers.")
             # Parse string criteria like "1.05vdw_sum"
             match = re.match(r"([\d\.]+)([a-zA-Z_*]+)", self.criteria.distance)
             if not match:
@@ -205,15 +235,12 @@ class dimers(object):
         for f_idx, frame in enumerate(self.traj.frames):
             if self.com:
                 # CoM distances
-                coms_a = np.stack([frame[p[0].tolist()].calc_com() for p in self.results.pairs])
-                coms_b = np.stack([frame[p[1].tolist()].calc_com() for p in self.results.pairs])
+                coms_a = np.stack([frame[_as_index(p[0])].calc_com() for p in self.results.pairs])
+                coms_b = np.stack([frame[_as_index(p[1])].calc_com() for p in self.results.pairs])
                 if mic:
-                    # Implement vectorized MIC dist for CoM
-                    diff = coms_b - coms_a
-                    from fishmol.utils import cart2xys, xys2cart
-                    f_diff = cart2xys(diff, self.traj.cell)
-                    f_diff -= np.round(f_diff)
-                    dists = np.linalg.norm(xys2cart(f_diff, self.traj.cell), axis=1)
+                    # Vectorised MIC distance; per-frame cell keeps NPT trajectories correct
+                    cell = frame.cell if frame.has_cell else self.traj.cell
+                    dists = np.atleast_1d(mic_dist(coms_a, coms_b, cell=cell))
                 else:
                     dists = np.linalg.norm(coms_b - coms_a, axis=1)
                 
@@ -371,13 +398,20 @@ class DLDDF(object):
         dimers_data.pair_filter(mic=mic, filename=filename)
         self.results.dimers = dimers_data.results.dimers
     
-    def calculate(self, mic=True, plot=False, levels=25, xlims=None, ylims=None, filename=None, **kwargs):
+    def calculate(self, nframes=None, mic=True, plot=False, bins=None, levels=25, xlims=None, ylims=None, filename=None, **kwargs):
         """Compute the DLDDF 2-D histogram using continuous event tracking.
 
         Unlike the original chunked approach, this implementation tracks every 
         dimer formation event from its birth to its death, ensuring correct 
         lifetimes and displacements without sampling bias or truncation.
+
+        ``nframes`` and ``bins`` are accepted for backward compatibility and
+        ignored: events are tracked over the whole trajectory, and binning is
+        set by ``nbins``/``range`` at construction time.
         """
+        if nframes is not None or bins is not None:
+            warnings.warn("DLDDF.calculate: 'nframes' and 'bins' are ignored by the continuous event-tracking "
+                          "algorithm; set histogram bins via DLDDF(nbins=...).", DeprecationWarning)
         # Determine the data key in the dimer records
         if not self.results.dimers:
             raise ValueError("No dimer data found. Call dimer_res() first.")
@@ -394,7 +428,8 @@ class DLDDF(object):
         for f_idx in range(n_frames):
             current_dimers = self.results.dimers[f_idx][key]
             # Convert current list of lists to a set of tuples for O(1) lookup
-            current_set = {tuple(p) if isinstance(p, list) else (p,) for p in current_dimers}
+            # Pairs may hold atom-index groups (com=True), so hash them recursively
+            current_set = {_hashable(p) if isinstance(p, (list, tuple)) else (int(p),) for p in current_dimers}
             
             # 1. Identify dimers that just broke
             broken = [p for p in active_events if p not in current_set]
@@ -406,7 +441,7 @@ class DLDDF(object):
                     lifetime = (end_f - start_f + 1) * dt_ps
                     # Displacement of the pair's centre of mass
                     # Note: p can be (atom1, atom2) or (D, H, A)
-                    p_indices = list(p)
+                    p_indices = [int(i) for i in deepflatten(p)]
                     com_start = self.traj.frames[start_f][p_indices].calc_com()
                     com_end = self.traj.frames[end_f][p_indices].calc_com()
                     
@@ -429,7 +464,7 @@ class DLDDF(object):
         for p, start_f in active_events.items():
             end_f = n_frames - 1
             lifetime = (end_f - start_f + 1) * dt_ps
-            p_indices = list(p)
+            p_indices = [int(i) for i in deepflatten(p)]
             com_start = self.traj.frames[start_f][p_indices].calc_com()
             com_end = self.traj.frames[end_f][p_indices].calc_com()
             dist = mic_dist(com_start, com_end, cell=self.traj.cell) if mic else np.linalg.norm(com_end - com_start)
@@ -664,11 +699,14 @@ def calc_tau(model, *params):
     Parameters
     ----------
     model : str
-        Either 'biexp' or 'kww'.
+        Either 'biexp' or 'kww'. For backward compatibility, a legacy call
+        ``calc_tau(amp1, tau1, tau2)`` without a model name is treated as 'biexp'.
     *params : floats
         For 'biexp': amp1, tau1, tau2
         For 'kww': tau, beta
     """
+    if not isinstance(model, str):
+        model, params = 'biexp', (model, *params)
     if model.lower() == 'biexp':
         amp1, tau1, tau2 = params
         res = amp1 * tau1 + (1 - amp1) * tau2
@@ -762,14 +800,21 @@ def auto_cor(data="hbonds.json", nframes=1000, sampling=1, skip=10, index=":", t
         def canon(b): return tuple(deepflatten(list(b["donor"].values()) + list(b["acceptor"].values())))
     elif "d_h_a_pairs" in sample:
         key = "d_h_a_pairs"
-        def canon(b): return tuple(b)
+        canon = _hashable
     elif "pairs" in sample:
         key = "pairs"
-        def canon(b): return tuple(b)
+        canon = _hashable
     else:
         raise ValueError("Unrecognised JSON format.")
 
-    processed_frames = [{canon(b) for b in f[key]} for f in frames_raw]
+    def frame_entries(f):
+        entries = f[key]
+        # Files written by older versions squeezed a single-pair frame to a flat list, e.g. [3, 7]
+        if key != "hbonds" and len(entries) > 0 and isinstance(entries[0], (int, np.integer)):
+            return [entries]
+        return entries
+
+    processed_frames = [{canon(b) for b in frame_entries(f)} for f in frames_raw]
 
     # 3. Compute Autocorrelation with Sliding Window
     total_frames = len(processed_frames)

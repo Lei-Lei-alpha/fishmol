@@ -13,7 +13,7 @@ from typing import Any, List, Optional, Tuple, Union, Dict
 from recordclass import make_dataclass, asdict
 import matplotlib.pyplot as plt
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from fishmol.utils import to_sublists, make_comb, update_progress, cart2xys, xys2cart
+from fishmol.utils import to_sublists, make_comb, update_progress, cart2xys, xys2cart, mic_dist
 from fishmol import style
 from scipy.optimize import curve_fit
 from scipy.special import gamma
@@ -645,21 +645,55 @@ class VRD(object):
         self.lags = np.arange(0, self.num, self.sampling)
         self.results.t = self.lags * self.t_step / 1000.0
     
-    def calculate(self, l: int = 2, fit: bool = False, plot: bool = True, log_scale: bool = False, **kwargs: Any) -> Any:
-        """Compute C_l(t) using dense time origins."""
+    def calculate(self, l: int = 2, mean: bool = True, fit: bool = False, plot: bool = True, log_scale: bool = False, **kwargs: Any) -> Any:
+        """Compute C_l(t) using dense time origins.
+
+        ``l`` is the Legendre order (1, 2 or 3; default 2). With ``mean=True``
+        C_l(t) is averaged over all tracked vectors, giving one curve; with
+        ``mean=False`` it is averaged over time origins only, giving one curve
+        per vector (shape ``(n_lags, n_vectors)``). KWW fitting needs a single
+        curve and is skipped when ``mean=False``.
+
+        ``spec`` is normally the two-group form ``[g1, g2]`` passed to
+        :func:`make_comb`. A list of explicit ``[i, j]`` index pairs is also
+        accepted, but only when it does not have exactly two entries (which
+        would be indistinguishable from the two-group form).
+        """
+        if l not in (1, 2, 3):
+            raise ValueError("l = 1, 2 or 3")
         self.results.l = l
         if self.traj is not None:
-            is_specific = len(self.spec) > 0 and hasattr(self.spec[0], '__len__') and len(self.spec[0]) == 2 and isinstance(self.spec[0][0], (int, np.integer))
-            combs = self.spec if is_specific else make_comb(*self.spec)
+            is_specific = (len(self.spec) != 2 and len(self.spec) > 0
+                           and all(hasattr(x, '__len__') and len(x) == 2
+                                   and all(isinstance(i, (int, np.integer)) for i in x) for x in self.spec))
+            combs = [list(x) for x in self.spec] if is_specific else make_comb(*self.spec)
             vecs = np.stack([f.vecs(combs=combs, normalise=True, mic=True) for f in self.traj])
         else:
-            vecs = np.asarray(self.spec, dtype=float)
+            # Copy so the caller's array is not normalised in place
+            vecs = np.array(self.spec, dtype=float)
             if vecs.ndim == 2: vecs = vecs[:, np.newaxis, :]
             vecs /= np.linalg.norm(vecs, axis=-1, keepdims=True)
 
         n_frames, n_vecs, _ = vecs.shape
         t0_indices = np.arange(0, n_frames - self.lags[-1], self.skip)
-        res_per_origin = np.zeros((len(t0_indices), len(self.lags)))
+        if len(t0_indices) == 0:
+            # Every time origin would run past the end of the trajectory, so
+            # the averages below would be over an empty slice and C(t) would
+            # come back silently all-NaN.
+            raise ValueError(
+                f"The correlation window is longer than the trajectory: "
+                f"num={self.num} needs more than {self.lags[-1]} frames after "
+                f"the first time origin, but only {n_frames} frames are "
+                f"available. Reduce num (currently {self.num}) to at most "
+                f"{n_frames} or supply a longer trajectory."
+            )
+        # With mean=True the per-vector axis is averaged away immediately, so
+        # it is never materialised: carrying it through the accumulator would
+        # make the buffer n_vecs times larger than the result it produces and
+        # can exhaust memory on long trajectories with many tracked vectors.
+        shape = ((len(t0_indices), len(self.lags)) if mean
+                 else (len(t0_indices), len(self.lags), n_vecs))
+        res_per_origin = np.zeros(shape)
 
         for i, t0 in enumerate(t0_indices):
             u0, ut = vecs[t0], vecs[t0 + self.lags]
@@ -667,12 +701,15 @@ class VRD(object):
             if l == 1: pl = dots
             elif l == 2: pl = 0.5 * (3 * dots**2 - 1)
             elif l == 3: pl = 0.5 * (5 * dots**3 - 3 * dots)
-            res_per_origin[i] = pl.mean(axis=1)
+            res_per_origin[i] = pl.mean(axis=1) if mean else pl
             update_progress(i / len(t0_indices))
 
         self.results.C_t = res_per_origin.mean(axis=0)
         self.results.C_t_error = res_per_origin.std(axis=0) / np.sqrt(len(t0_indices))
 
+        if fit and not mean:
+            warnings.warn("VRD.calculate: KWW fitting requires mean=True; skipping the fit.")
+            fit = False
         if fit:
             def kww(t, tau, b): return np.exp(-np.power(np.maximum(t, 0) / tau, b))
             idx_e = np.where(self.results.C_t < 1/np.e)[0]
@@ -686,7 +723,9 @@ class VRD(object):
         update_progress(1.0)
         if plot:
             fig, ax = plt.subplots(figsize=(4.2, 3.6))
-            ax.errorbar(self.results.t, self.results.C_t, yerr=self.results.C_t_error, fmt='o', ms=4, **kwargs)
+            C_t, C_err = np.atleast_2d(self.results.C_t.T).T, np.atleast_2d(self.results.C_t_error.T).T
+            for j in range(C_t.shape[1]):
+                ax.errorbar(self.results.t, C_t[:, j], yerr=C_err[:, j], fmt='o', ms=4, **kwargs)
             if fit: ax.plot(self.results.t_fit, self.results.C_t_fit, 'r-', lw=2)
             ax.set_xlabel("t (ps)"); ax.set_ylabel(f"$C_{l}(t)$")
             if log_scale: ax.set_yscale('log')
@@ -701,7 +740,7 @@ class VRD(object):
         
         print(f" Legendre Polynomial Order (l) : {self.results.l}")
         
-        if hasattr(self.results, 'tau'):
+        if getattr(self.results, 'tau', None) is not None:
             print("-" * 75)
             print(" STRETCHED EXPONENTIAL (KWW) FIT RESULTS:")
             print(f" Relaxation Time (tau)  : {self.results.tau:.4f} ps")
@@ -902,8 +941,7 @@ class VHCF(object):
                 t0s = np.arange(0, self.traj.nframes - sep, t0_stride)
                 all_d = []
                 for t0 in t0s:
-                    d = xys2cart(cart2xys(p2[t0+sep]-p1[t0], self.traj.cell) % 1.0 - 0.5, self.traj.cell)
-                    all_d.append(np.linalg.norm(d, axis=1))
+                    all_d.append(np.atleast_1d(mic_dist(p1[t0], p2[t0+sep], cell=self.traj.cell)))
                 dists = np.concatenate(all_d)
                 c, _ = np.histogram(dists, **asdict(self.settings))
                 self.results.g_rt[i] = c / (density * vols * len(t0s))

@@ -4,6 +4,7 @@ format: jb-book
 root: intro
 chapters:
 - file: trajectory_IO
+- file: modules
 - file: MSD_diff_coeff
 - file: diff_aniso
 - file: H_bond

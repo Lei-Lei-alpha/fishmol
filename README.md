@@ -28,7 +28,11 @@ A pure-Python package for post-processing molecular dynamics trajectories.
 
 ## Features
 
-- **Trajectory I/O** — fast memory-mapped reading of extended XYZ files; write filtered trajectories back to disk
+- **Trajectory I/O** — one constructor for extended XYZ, CP2K runs, LAMMPS dumps,
+  VASP (`XDATCAR`/`OUTCAR`/`vasprun.xml`/`POSCAR`) and ASE `.traj`; the format is
+  detected automatically, frames are parsed lazily, units are normalised to
+  Å/fs/eV, and most formats can be written back out. New formats plug into a
+  registry without touching FishMol
 - **PBC-aware geometry** — distances, angles, dihedrals, and vectors under the minimum image convention for triclinic cells
 - **Molecule recognition** — automatic clustering of atoms into molecules via a covalent-radius bonding graph
 - **Distribution functions** — radial (RDF), angular (ADF), dihedral (DDF), and combined 2-D (CDF) distribution functions
@@ -93,7 +97,9 @@ cell = [
     [-0.9719, -1.2106, 15.1054],
 ]
 
-# Load a trajectory (5 fs timestep, all frames)
+# Load a trajectory (5 fs timestep, all frames).
+# The format is detected automatically -- a LAMMPS dump, an ASE .traj, a VASP
+# XDATCAR or a whole CP2K run directory work the same way.
 traj = trj.Trajectory(timestep=5, data="trajectory.xyz", index=":", cell=cell)
 
 # Calibrate centre-of-mass drift, wrap into box
@@ -112,7 +118,8 @@ Full worked examples are in the [online documentation](https://lei-lei-alpha.git
 
 | Notebook | Description |
 |----------|-------------|
-| [Trajectory I/O](https://lei-lei-alpha.github.io/fishmol/trajectory_IO.html) | Reading, viewing, calibrating, wrapping, writing, and filtering trajectories; automatic molecule recognition |
+| [Trajectory I/O](https://lei-lei-alpha.github.io/fishmol/trajectory_IO.html) | Reading every supported format (extended XYZ, CP2K, LAMMPS, VASP, ASE `.traj`), viewing, calibrating, wrapping, writing, streaming, and filtering trajectories; automatic molecule recognition |
+| [Module Reference](https://lei-lei-alpha.github.io/fishmol/modules.html) | Every analysis module in one place, with the theory behind each one |
 | [MSD & Diffusion Coefficient](https://lei-lei-alpha.github.io/fishmol/MSD_diff_coeff.html) | FFT-based MSD, Einstein relation, unit conversion, dual-axis MSD/*D* plot |
 | [Diffusion Anisotropy](https://lei-lei-alpha.github.io/fishmol/diff_aniso.html) | Spherical MSD projection, 3-D anisotropy surface, Voronoi channel analysis |
 | [Hydrogen Bond Lifetime](https://lei-lei-alpha.github.io/fishmol/H_bond.html) | H-bond recognition, geometry heatmap, biexponential lifetime fitting |

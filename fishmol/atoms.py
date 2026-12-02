@@ -1,11 +1,19 @@
 import numpy as np
 import itertools
-from recordclass import make_dataclass, dataobject
-from typing import Dict, List, Tuple, Union, Optional, Any, Sequence
-from fishmol.data import elements
+from recordclass import make_dataclass
+from typing import Dict, List, Tuple, Union, Optional, Any
+from fishmol.data import elements, masses_of
 from fishmol.utils import make_comb, cart2xys, xys2cart, translate_pretty
+# ``Cell``/``as_cell`` live in fishmol.utils (the lower-level module) but are
+# re-exported here, where most callers expect them.
+from fishmol.utils import Cell, as_cell  # noqa: F401
 
-Cell = make_dataclass("Cell", 'lattice')
+#: Names accepted for the fractional ("crystal") and Cartesian coordinate bases.
+_CRYS_NAMES = ['Crystal', 'Crys', 'Cr', 'S']
+_CART_NAMES = ['Cartesian', 'Cart', 'Ca', 'R']
+_CoordNames = make_dataclass("Coord_names", 'crys_names cart_names')
+_COORD_NAMES = _CoordNames(_CRYS_NAMES, _CART_NAMES)
+
 
 class Atom(np.ndarray):
     """
@@ -25,20 +33,13 @@ class Atom(np.ndarray):
         Periodic boundary conditions. Default: (True, True, True).
     """
     def __new__(cls, symb: str, pos: Union[List[float], np.ndarray], cell: Any = None, basis: str = 'Cartesian', pbc: Tuple[int, int, int] = (1,1,1)) -> 'Atom':
-        dc_cell = make_dataclass("Cell", 'lattice')
-        crys_names = ['Crystal', 'Crys', 'Cr', 'S']
-        cart_names = ['Cartesian', 'Cart', 'Ca', 'R']
-        coord_names = make_dataclass("Coord_names", 'crys_names cart_names')
         dt = np.dtype([('symb', np.str_, 2), ('pos', np.float64, (3,))])
         obj = np.asarray([(symb, pos)], dtype=dt).view(cls)
         obj._symb = symb
         obj._pos = np.asarray(pos, dtype=float)
         obj._basis = basis
-        obj._coord_names = coord_names(crys_names, cart_names)
-        if isinstance(cell, dataobject):
-            obj._cell = cell
-        else:
-            obj._cell = dc_cell(np.asarray(cell))
+        obj._coord_names = _COORD_NAMES
+        obj._cell = as_cell(cell)
         obj._pbc = pbc
         return obj
 
@@ -103,12 +104,8 @@ class Atoms(np.ndarray):
     structured array for efficient access. It handles coordinate basis 
     conversions and Minimum Image Convention (MIC) calculations automatically.
     """
-    def __new__(cls, symbs: Union[List[str], str, np.ndarray], pos: Union[List[List[float]], np.ndarray], cell: Any = None, basis: str ='Cartesian', pbc: Tuple[int, int, int] = (1,1,1), forces: Optional[np.ndarray] = None, velocities: Optional[np.ndarray] = None, energy: Optional[float] = None, timestamp: Optional[float] = None) -> 'Atoms':
+    def __new__(cls, symbs: Union[List[str], str, np.ndarray], pos: Union[List[List[float]], np.ndarray], cell: Any = None, basis: str ='Cartesian', pbc: Tuple[int, int, int] = (1,1,1), forces: Optional[np.ndarray] = None, velocities: Optional[np.ndarray] = None, energy: Optional[float] = None, timestamp: Optional[float] = None, info: Optional[Dict[str, Any]] = None) -> 'Atoms':
         dt = np.dtype([('symbol', np.str_, 2), ('position', np.float64, (3,)), ('force', np.float64, (3,)), ('velocity', np.float64, (3,))])
-        dc_cell = make_dataclass("Cell", 'lattice')
-        crys_names = ['Crystal', 'Crys', 'Cr', 'S']
-        cart_names = ['Cartesian', 'Cart', 'Ca', 'R']
-        coord_names = make_dataclass("Coord_names", 'crys_names cart_names')
         
         if isinstance(symbs, str):
             # Parse chemical formula: e.g. "H2O" -> ["H", "H", "O"]
@@ -138,12 +135,10 @@ class Atoms(np.ndarray):
         obj._energy = energy
         obj._timestamp = timestamp
         obj._basis = basis
-        obj._coord_names = coord_names(crys_names, cart_names)
-        if isinstance(cell, dataobject):
-            obj._cell = cell
-        else:
-            obj._cell = dc_cell(np.asarray(cell))
+        obj._coord_names = _COORD_NAMES
+        obj._cell = as_cell(cell)
         obj._pbc = pbc
+        obj._info = dict(info) if info else {}
         return obj
 
     def __array_finalize__(self, obj: Any) -> None:
@@ -151,6 +146,7 @@ class Atoms(np.ndarray):
         self._cell = getattr(obj, '_cell', None)
         self._basis = getattr(obj, '_basis', None)
         self._pbc = getattr(obj, '_pbc', (1,1,1))
+        self._info = getattr(obj, '_info', {})
 
     @property
     def symbs(self): return self._symbs
@@ -188,7 +184,20 @@ class Atoms(np.ndarray):
     def coord_names(self): return self._coord_names
     @property
     def pbc(self): return self._pbc
-        
+    @property
+    def info(self) -> Dict[str, Any]:
+        """Free-form per-frame metadata (source format, MD step, stress, ...)."""
+        if getattr(self, '_info', None) is None:
+            self._info = {}
+        return self._info
+    @info.setter
+    def info(self, value): self._info = dict(value) if value else {}
+
+    @property
+    def has_cell(self) -> bool:
+        """True when a usable ``(3, 3)`` lattice is attached to this frame."""
+        return getattr(self.cell, 'lattice', None) is not None
+
     def __len__(self) -> int:
         return len(self.symbs)
     
@@ -214,19 +223,20 @@ class Atoms(np.ndarray):
         
         return self.__class__(symbs=self.symbs[select], pos=self.pos[select], cell=self.cell, basis=self.basis, pbc=self.pbc, 
                              forces=self.forces[select] if self.forces is not None else None,
-                             velocities=self.velocities[select] if self.velocities is not None else None)
+                             velocities=self.velocities[select] if self.velocities is not None else None,
+                             energy=self.energy, timestamp=self.timestamp, info=self.info)
 
     def to_cart(self) -> 'Atoms':
         """Ensure coordinates are in Cartesian (Å)."""
         if self.basis in self.coord_names.cart_names: return self
         new_pos = xys2cart(self.pos, self.cell)
-        return self.__class__(symbs=self.symbs, pos=new_pos, cell=self.cell, basis='Cartesian', pbc=self.pbc, forces=self.forces, velocities=self.velocities, energy=self.energy, timestamp=self.timestamp)
+        return self.__class__(symbs=self.symbs, pos=new_pos, cell=self.cell, basis='Cartesian', pbc=self.pbc, forces=self.forces, velocities=self.velocities, energy=self.energy, timestamp=self.timestamp, info=self.info)
 
     def to_crys(self) -> 'Atoms':
         """Ensure coordinates are in Crystal (fractional)."""
         if self.basis in self.coord_names.crys_names: return self
         new_pos = cart2xys(self.pos, self.cell)
-        return self.__class__(symbs=self.symbs, pos=new_pos, cell=self.cell, basis='Crystal', pbc=self.pbc, forces=self.forces, velocities=self.velocities, energy=self.energy, timestamp=self.timestamp)
+        return self.__class__(symbs=self.symbs, pos=new_pos, cell=self.cell, basis='Crystal', pbc=self.pbc, forces=self.forces, velocities=self.velocities, energy=self.energy, timestamp=self.timestamp, info=self.info)
 
     def vec(self, a: int, b: int, mic: bool = False) -> np.ndarray:
         """Vector connecting atom a to atom b."""
@@ -368,8 +378,19 @@ class Atoms(np.ndarray):
         return pairs.tolist(), np.rad2deg(np.arccos(np.clip(cos, -1.0, 1.0)))
 
     def calc_com(self) -> np.ndarray:
-        """Calculate the mass-weighted center of mass."""
-        masses = np.array([elements[s] for s in self.symbs])
+        """Calculate the mass-weighted centre of mass.
+
+        The result is in the frame's current basis, so for a frame read in the
+        fractional basis it is a fractional centre of mass --- call
+        :meth:`to_cart` first if you need Angstrom.
+
+        Raises
+        ------
+        KeyError
+            If any symbol is not a chemical element; the message explains how
+            to resolve unmapped atom types.
+        """
+        masses = np.asarray(masses_of(self.symbs), dtype=float)
         return np.dot(masses, self.pos) / masses.sum()
 
     def wrap_pos(self, center: Tuple[float, float, float] = (0.5, 0.5, 0.5), pretty_translation: bool = False, eps: float = 1e-7) -> 'Atoms':
